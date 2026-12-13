@@ -281,32 +281,64 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
       if (curve.complete || state.positions.has(mint) || pendingBuy.has(mint)) continue;
       const until = cooldownUntil.get(mint);
       if (until !== undefined && slot < until - (600 - cooldown)) continue;
+      // Liquidity band: below realMin the curve is too thin to exit
+      // cleanly after fees; above 35 SOL it is nearly graduated and
+      // the remaining upside no longer pays for the entry friction.
       const realSol = Number(curve.real_quote_reserves) / SOL;
-      if (realSol < realMin || realSol > 35) continue; // too thin, or nearly graduated
+      const tooThin = realSol < realMin;
+      const nearlyGraduated = realSol > 35;
+      if (tooThin || nearlyGraduated) continue;
+
+      // Activity: the coin must have traded enough, recently, and be
+      // young enough that its move is still a curve move, not noise
+      // on an old, abandoned mint.
       const t = tracks.get(mint);
-      if (t === undefined || t.trades < minTrades || t.lastPrice <= 0) continue;
-      if (slot - t.lastSlot > 300) continue; // stale: no recent trade
-      if (curve.created_slot !== null && slot - curve.created_slot > 22_000) continue;
+      if (t === undefined) continue;
+      if (t.trades < minTrades || t.lastPrice <= 0) continue;
+      const stale = slot - t.lastSlot > 300;
+      if (stale) continue; // no recent trade: the mark is not live
+      const tooOld =
+        curve.created_slot !== null && slot - curve.created_slot > 22_000;
+      if (tooOld) continue;
+
+      // Flow: decayed buy volume must clear the urgency-scaled floor
+      // and dominate sell volume, so we join a move other buyers are
+      // already paying for instead of trying to start one alone.
       if (t.buyEma < flowMin) continue;
-      const buyShare = t.buyEma / Math.max(1, t.buyEma + t.sellEma);
+      const totalFlow = Math.max(1, t.buyEma + t.sellEma);
+      const buyShare = t.buyEma / totalFlow;
       if (buyShare < buyShareMin) continue;
+
+      // Momentum: the 750-slot move must be positive (or only mildly
+      // negative when urgency/desperation loosens the filters), and
+      // the 150-slot move must not already be rolling over.
       const momMid = momentum(t, slot, 750);
       const momShort = momentum(t, slot, 150);
       if (momMid === null || momMid < momMidMin) continue;
       if (momShort !== null && momShort < momShortMin) continue;
+
+      // Peak distance: a coin already far below its 1,500-slot high
+      // is dumping; buying that dip on a bonding curve usually means
+      // providing exit liquidity to earlier holders.
       const peak = recentPeak(t, slot, 1_500);
       const peakDrawdown = peak > 0 ? 1 - t.lastPrice / peak : 0;
-      if (peakDrawdown > maxPeakDrawdown) continue; // already dumping from its high
+      if (peakDrawdown > maxPeakDrawdown) continue;
 
+      // Size feasibility: the 1%-of-reserve cap must still allow a
+      // round trip above the 0.01 SOL guardrail minimum.
       const cap = state.maxBuyLamports(mint);
       if (cap < BigInt(Math.floor(MIN_ROUND_TRIP))) continue;
 
+      // Score: momentum first, then buy-share, flow size, and buyer
+      // breadth, penalised by distance from the recent peak. Every
+      // term is capped so one vertical coin cannot dominate sizing.
+      const momentumTerm = Math.min(momMid, 1) * 0.45;
+      const buyShareTerm = buyShare * 0.25;
+      const flowTerm = Math.min(t.buyEma / SOL, 1) * 0.2;
+      const breadthTerm = Math.min(t.buyers.size / 40, 1) * 0.1;
+      const peakPenalty = peakDrawdown * 0.5;
       const score =
-        Math.min(momMid, 1) * 0.45 +
-        buyShare * 0.25 +
-        Math.min(t.buyEma / SOL, 1) * 0.2 +
-        Math.min(t.buyers.size / 40, 1) * 0.1 -
-        peakDrawdown * 0.5;
+        momentumTerm + buyShareTerm + flowTerm + breadthTerm - peakPenalty;
       // Never rebuy a completed mint until 24 distinct coins are banked,
       // so repeat trades cannot starve the 20-coin guardrail.
       if (completedMints.size < 24 && completedMints.has(mint)) continue;
